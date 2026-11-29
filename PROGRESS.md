@@ -206,3 +206,8 @@ Result (`tools/eval_ic_ocr.py` → `models/ic_ocr_eval.json`):
   - `python train.py eval-detector` reproduces all four detector rows exactly (tiled ×2: 0.522, recall 0.486, precision 0.509).
   - `python train.py eval-chips` gives 24/36 identified, 0 wrong, 0 false claims (baseline 4/36).
   - `pytest test_project.py`: 28 pass. The app was also checked in a local browser.
+
+### 2026-11-29 (Sun)
+- Literature review written: `docs/Literature_Review.docx` (18 pages, about 4,900 words, 11 sections, Table 1, 66 IEEE-style references in order of first citation). Written in a plain beginner-MS-student voice; name, ID, course and supervisor are placeholders on the title page.
+- How the sources were checked: 8 research agents found candidate sources by theme. Each source then had two independent checks: one confirmed it exists and that its bibliographic details match Crossref or the publisher page; one read the abstract or full text to confirm it supports the claim. That kept 53 unique sources and dropped 7. A gap check added 13 more (e.g. Kuo et al. WACV 2019, FICS-PCB, soft sampling, calibration), each checked the same way. A final per-reference check of the finished draft (66 agents) corrected 19 statements (e.g. the SAHI full-image pass is for large objects; the LIME "trust" experiment used simulated users; VisA PCB sets have about 1,000 normal images each) and completed 2 references (COCO and Palczewska series volumes).
+- Honest limits stated in the review: synthetic repair records, incomplete component labels, an uncalibrated BER risk score, and that the decision-path explanation can be inconsistent (Lundberg et al. 2020) and has not been tested with technicians.
