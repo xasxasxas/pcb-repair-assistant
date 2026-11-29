@@ -12,10 +12,7 @@
   **PCB WACV 2019 dataset**: C.-W. Kuo, J. Ashmore, D. Huggins, Z. Kira, "Data-Efficient Graph Embedding
   Learning for PCB Component Detection", WACV 2019, https://arxiv.org/abs/1811.06994. Checked
   against the original release; it adds no boards beyond those already in the Roboflow version.
-* **pcb-components detection, version 1** (fedoration),
-  https://universe.roboflow.com/fedoration/pcb-components-detection/dataset/1. CC BY 4.0.
-  Examined but not used (its labels are unnamed numbers).
 
 ## Models and libraries
-* YOLOv8 by Ultralytics (AGPL-3.0), used for training. The exported detector is used for this academic project.
+* YOLOv8n by Ultralytics (AGPL-3.0), fine-tuned for this academic project and exported to ONNX.
 * ONNX Runtime (MIT), scikit-learn (BSD-3), Tesseract OCR (Apache 2.0), Streamlit (Apache 2.0).

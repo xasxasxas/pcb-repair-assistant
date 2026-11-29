@@ -1,492 +1,411 @@
 """
-PCB Repair Assistant - everything the app does with a board photo and a job.
+PCB Repair Assistant - all the AI and ML logic (the screens are in app.py).
 
-  1. TAG OCR         read the yellow asset tag (Tesseract)             AI, pretrained
-  2. PART DETECTOR   find and classify components (YOLOv8s, tiled)     AI, fine-tuned by us
-  3. CHIP OCR        read the part number printed on the big chips     AI, pretrained
-  4. BOM             parts list built from 2 and 3
-  5. EXPLANATION     why the Random Forest gave this BER risk / hours  ML, trained by us
+  Part 1  TAG OCR          read board type and serial number from the photo   AI (Tesseract, pretrained)
+  Part 2  PART DETECTOR    find the components on the board                   AI (YOLOv8n, fine-tuned by us)
+  Part 3  REPAIR DATA      make 600 synthetic repair records                  (our own generator)
+  Part 4  ML MODELS        fault classifier + BER risk + repair hours         ML (trained by us)
+  Part 5  EXPLANATION      why the Random Forest gave this answer
 
-The models are created and scored in train.py. The screens are in app.py.
+Train the ML models:   python pcb_ai.py train      (a few seconds)
 """
-import contextlib
-import csv
 import difflib
 import json
 import os
+import random
 import re
-import threading
+import sys
 from pathlib import Path
 
+import joblib
 import numpy as np
 import pandas as pd
 import pytesseract
-from PIL import Image, ImageDraw, ImageFilter, ImageOps
+from PIL import Image, ImageDraw, ImageOps
 from scipy import ndimage
 
 ROOT = Path(__file__).parent
+DATA = ROOT / "data"
 MODELS = ROOT / "models"
+SEED = 42
+os.environ.setdefault("OMP_THREAD_LIMIT", "1")   # Tesseract is faster on small images with one thread
+WINDOWS_TESSERACT = Path("C:/Program Files/Tesseract-OCR/tesseract.exe")
+if WINDOWS_TESSERACT.exists():                    # the usual install place on Windows
+    pytesseract.pytesseract.tesseract_cmd = str(WINDOWS_TESSERACT)
 
 
 # =====================================================================
-# 1. TAG OCR - read board type, revision and serial number from the photo
+# Part 1. TAG OCR - read the asset tag
 # =====================================================================
-# Raw OCR on a whole board photo fails (15 of 50 serials): silkscreen text and
-# chip markings drown out the tag. So we first FIND the yellow tag by colour,
-# crop it, clean it up, and only then run OCR (49 of 50).
+# OCR on the whole board photo reads the tag badly (silkscreen and chip text get
+# in the way). So we first find the yellow tag by its colour, crop it, turn it
+# into clean black-and-white text, and only then run OCR.
 
-def preprocess(img):
-    """Grayscale -> upscale -> contrast stretch -> Otsu threshold (black text on white)."""
-    g = ImageOps.grayscale(img)
-    if g.width < 1600:
-        s = 1600 / g.width
-        g = g.resize((int(g.width * s), int(g.height * s)), Image.LANCZOS)
-    arr = np.asarray(ImageOps.autocontrast(g, cutoff=2))
-    # Otsu: pick the threshold that best separates dark and light pixels
-    hist = np.bincount(arr.ravel(), minlength=256).astype(float)
-    total, sum_all = arr.size, np.dot(np.arange(256), hist)
-    w_b = sum_b = 0.0
-    best_t, best_var = 128, 0.0
-    for t in range(256):
-        w_b += hist[t]
-        if w_b == 0 or w_b == total:
-            continue
-        sum_b += t * hist[t]
-        m_b, m_f = sum_b / w_b, (sum_all - sum_b) / (total - w_b)
-        var = w_b * (total - w_b) * (m_b - m_f) ** 2
-        if var > best_var:
-            best_var, best_t = var, t
-    return Image.fromarray(((arr > best_t) * 255).astype(np.uint8))
-
-
-def _best_region(mask, min_frac=0.004, min_fill=0.6, aspect=None):
-    """Largest connected region that looks like a filled rectangle (a tag)."""
-    mask = ndimage.binary_opening(mask, iterations=1)
-    mask = ndimage.binary_fill_holes(ndimage.binary_closing(mask, iterations=4))
-    lab, _ = ndimage.label(mask)
-    best, best_area = None, min_frac * mask.size
-    for i, sl in enumerate(ndimage.find_objects(lab), start=1):
-        area = (lab[sl] == i).sum()
-        h, w = sl[0].stop - sl[0].start, sl[1].stop - sl[1].start
-        ratio = max(w, h) / max(1, min(w, h))
-        if aspect and not (aspect[0] <= ratio <= aspect[1]):
-            continue                     # e.g. long gold edge connectors are yellow too
-        if area > best_area and area / (h * w) >= min_fill:
-            best, best_area = sl, area
-    return best
-
-
-def find_label(img):
-    """Crop the photo to the asset tag: a yellow tag first, else a white sticker.
-    Returns the whole photo if nothing tag-like is found."""
+def find_tag(img):
+    """Crop the photo to the yellow asset tag (or return the whole photo if none is found)."""
     rgb = img.convert("RGB")
-    scale = min(1.0, 700 / max(rgb.size))
-    small = rgb.resize((max(1, int(rgb.width * scale)), max(1, int(rgb.height * scale)))) if scale < 1 else rgb
-    a = np.asarray(small).astype(int)
-    r, g, b = a[..., 0], a[..., 1], a[..., 2]
+    scale = min(1.0, 700 / max(rgb.size))                      # work on a small copy (faster)
+    small = np.asarray(rgb.resize((int(rgb.width * scale), int(rgb.height * scale)))).astype(int)
+    r, g, b = small[..., 0], small[..., 1], small[..., 2]
     yellow = (r > 170) & (g > 140) & (b < 110) & (r - b > 100) & (g - b > 70)
-    white = (a.min(axis=2) > 170) & ((a.max(axis=2) - a.min(axis=2)) < 40)
-    sl = _best_region(yellow, aspect=(1.6, 3.6)) or _best_region(white, min_frac=0.01)
-    if sl is None:
-        return img
-    pad = 4
-    y0, y1 = max(sl[0].start - pad, 0), min(sl[0].stop + pad, small.height)
-    x0, x1 = max(sl[1].start - pad, 0), min(sl[1].stop + pad, small.width)
+
+    # join the yellow pixels into regions and keep the biggest one shaped like a tag
+    mask = ndimage.binary_fill_holes(ndimage.binary_closing(yellow, iterations=4))
+    labels, _ = ndimage.label(mask)
+    best, best_area = None, 0.004 * mask.size
+    for i, box in enumerate(ndimage.find_objects(labels), start=1):
+        h, w = box[0].stop - box[0].start, box[1].stop - box[1].start
+        area = (labels[box] == i).sum()
+        tag_shaped = 1.6 <= w / max(h, 1) <= 3.6 and area / (h * w) >= 0.6   # a filled, wide rectangle
+        if tag_shaped and area > best_area:
+            best, best_area = box, area
+    if best is None:
+        return rgb
+    y0, y1 = max(best[0].start - 4, 0), best[0].stop + 4      # rows of the tag (+4 px margin)
+    x0, x1 = max(best[1].start - 4, 0), best[1].stop + 4      # columns of the tag (+4 px margin)
+    # back to the full-size photo; PIL wants (left, top, right, bottom)
     return rgb.crop((int(x0 / scale), int(y0 / scale), int(x1 / scale), int(y1 / scale)))
 
 
-_env_lock = threading.Lock()
+def clean_for_ocr(img):
+    """Grayscale -> enlarge -> stretch contrast -> black/white with Otsu's threshold."""
+    g = ImageOps.grayscale(img)
+    if g.width < 1600:
+        g = g.resize((1600, int(g.height * 1600 / g.width)), Image.LANCZOS)
+    arr = np.asarray(ImageOps.autocontrast(g, cutoff=2))
+    # Otsu: try every threshold and keep the one that best separates dark and light pixels
+    hist = np.bincount(arr.ravel(), minlength=256)
+    best_t, best_score = 128, 0
+    for t in range(1, 256):
+        dark, light = hist[:t], hist[t:]
+        if dark.sum() == 0 or light.sum() == 0:
+            continue
+        mean_dark = (np.arange(t) * dark).sum() / dark.sum()
+        mean_light = (np.arange(t, 256) * light).sum() / light.sum()
+        score = dark.sum() * light.sum() * (mean_dark - mean_light) ** 2
+        if score > best_score:
+            best_t, best_score = t, score
+    return Image.fromarray(((arr >= best_t) * 255).astype(np.uint8))
 
 
-@contextlib.contextmanager
-def _single_thread_tesseract():
-    """Tesseract's own multi-threading makes small images much slower, so it is
-    limited to one thread, and only while Tesseract runs."""
-    with _env_lock:
-        old = os.environ.get("OMP_THREAD_LIMIT")
-        os.environ["OMP_THREAD_LIMIT"] = "1"
-        try:
-            yield
-        finally:
-            if old is None:
-                os.environ.pop("OMP_THREAD_LIMIT", None)
-            else:
-                os.environ["OMP_THREAD_LIMIT"] = old
+SERIAL = r"S\s*[/I1L|]?\s*N\s*[:.\-]?\s*([0-9OQ]{4,6})"       # "S/N: 8411", also when OCR reads S|N or 84O1
 
 
-def _tesseract(img, config):
-    with _single_thread_tesseract():
-        return pytesseract.image_to_string(img, config=config)
-
-
-def read_text(img, clean=True):
-    """OCR text of the tag. clean=False runs raw OCR on the whole photo (for comparison)."""
-    if not clean:
-        return _tesseract(img.convert("RGB"), "--psm 11")
-    text = _tesseract(preprocess(find_label(img)), "--psm 6")
-    if not re.search(r"S\s*[/I1L|]?\s*N\s*[:.\-]?\s*[0-9OQ]{4}", text.upper()):
-        # tag not isolated (e.g. a yellow tag on a yellow board): read the whole photo too
-        text += "\n" + _tesseract(img.convert("RGB"), "--psm 11")
-    return text
-
-
-def parse_label(text, known_boards):
-    """Pull board type, revision and serial number out of the OCR text,
-    forgiving common OCR slips (O read as 0, S/N read as S|N, ...)."""
+def read_tag(img, known_boards):
+    """OCR the tag and return {'board_type', 'serial', 'text'}."""
+    text = pytesseract.image_to_string(clean_for_ocr(find_tag(img)), config="--psm 6")
+    if not re.search(SERIAL, text.upper()):                    # tag not found: try the whole photo
+        text += "\n" + pytesseract.image_to_string(img.convert("RGB"), config="--psm 11")
     up = text.upper()
-    serial = rev = board = None
-    m = re.search(r"S\s*[/I1L|]?\s*N\s*[:.\-]?\s*([0-9OQ]{4,6})", up)
-    if m:
-        serial = m.group(1).replace("O", "0").replace("Q", "0")
-    m = re.search(r"REV\.?\s*([A-Z])\b", up)
-    if m:
-        rev = m.group(1)
-    for tok in re.findall(r"[A-Z0-9]{2,}\s*[-_]\s*[A-Z0-9]{2,}", up):
-        tok = re.sub(r"\s*[-_]\s*", "-", tok)
-        match = difflib.get_close_matches(tok, known_boards, n=1, cutoff=0.6)
-        if not match:                    # OCR often swaps letters for look-alike digits
-            match = difflib.get_close_matches(tok.translate(str.maketrans("0158", "OISB")),
-                                              known_boards, n=1, cutoff=0.6)
+    m = re.search(SERIAL, up)
+    serial = m.group(1).replace("O", "0").replace("Q", "0") if m else None
+    board = None
+    for word in re.findall(r"[A-Z0-9]{2,}\s*-\s*[A-Z0-9]{2,}", up):      # e.g. "PSU-CTRL"
+        match = difflib.get_close_matches(re.sub(r"\s", "", word), known_boards, n=1, cutoff=0.6)
         if match:
             board = match[0]
             break
-    return {"board_type": board, "revision": rev, "serial": serial}
+    return {"board_type": board, "serial": serial, "text": text}
 
 
 # =====================================================================
-# 2. PART DETECTOR - YOLOv8s, fine-tuned on tiles of real PCB photos
+# Part 2. PART DETECTOR - YOLOv8n, fine-tuned by us on real PCB photos
 # =====================================================================
-# The network looks at a fixed 1024 px square. In one pass the whole photo is
-# squeezed into it and a small resistor becomes a few blurry pixels. Tiled
-# detection enlarges the photo, cuts it into overlapping tiles and detects in
-# each tile, so small parts keep enough pixels to be recognised.
+# The network takes a 1024 x 1024 image and returns thousands of candidate
+# boxes, each with a score per part type. We keep the confident ones and remove
+# duplicates with non-maximum suppression (NMS).
 
-COLORS = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6"]
+COLOURS = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6"]
 
 
 class PartDetector:
-    def __init__(self, model=MODELS / "parts.onnx", meta=MODELS / "parts.json"):
-        import onnxruntime as ort
-        self.meta = json.loads(Path(meta).read_text())
-        self.names = self.meta["names"]              # the 7 part types
-        self.size = int(self.meta["imgsz"])          # network input size (1024)
-        # zoom the model was trained at: tiles were cut from photos resized to 2048 px
-        self.zoom = self.meta["tiling"]["long_side"] / self.size if "tiling" in self.meta else 1.5
-        self.session = ort.InferenceSession(str(model), providers=["CPUExecutionProvider"])
-        self.input = self.session.get_inputs()[0].name
+    def __init__(self):
+        import onnxruntime
+        self.info = json.loads((MODELS / "parts.json").read_text())
+        self.names = self.info["names"]                         # the 7 part types
+        self.size = self.info["imgsz"]                          # 1024
+        self.session = onnxruntime.InferenceSession(str(MODELS / "parts.onnx"))
 
-    def _run(self, canvas):
-        """Run the network on one square RGB image. Returns raw output (4 + classes, N)."""
-        x = np.asarray(canvas, dtype=np.float32).transpose(2, 0, 1)[None] / 255.0
-        return self.session.run(None, {self.input: x})[0][0]
-
-    def _named(self, boxes, scores, cls, iou):
-        keep = nms(boxes, scores, cls, iou)
-        return [{"class_id": int(cls[i]), "name": self.names[int(cls[i])], "score": float(scores[i]),
-                 "box": tuple(map(float, boxes[i]))} for i in keep]
-
-    def detect(self, img, score=0.30, iou=0.45):
-        """Single pass: the whole photo, letterboxed into the network's input square."""
-        w, h = img.size
-        s = min(self.size / w, self.size / h)
-        nw, nh = round(w * s), round(h * s)
-        px, py = (self.size - nw) // 2, (self.size - nh) // 2
-        canvas = Image.new("RGB", (self.size, self.size), (114, 114, 114))
-        canvas.paste(img.convert("RGB").resize((nw, nh), Image.BILINEAR), (px, py))
-        return self._named(*decode(self._run(canvas), s, px, py, w, h, score), iou)
-
-    def detect_tiled(self, img, zoom=None, overlap=0.25, score=0.30, iou=0.45):
-        """Tiled detection (what the app uses).
-
-        * the photo is enlarged `zoom` times relative to a single pass and cut
-          into overlapping tiles of the network's input size
-        * a box touching an inner tile edge is dropped: the part is cut off
-          there, and the neighbouring tile sees it whole
-        * one extra pass over the whole photo catches large parts (big chips,
-          connectors) that do not fit inside one tile
-        * duplicates from overlapping tiles are merged with NMS
-        """
+    def detect(self, img, min_score=0.30):
+        """Returns a list of parts: {'name', 'score', 'box': (x1, y1, x2, y2)}."""
+        # 1. shrink the photo to fit in the middle of a 1024 x 1024 grey square (keeping its shape)
         img = img.convert("RGB")
         w, h = img.size
-        f = (zoom or self.zoom) * self.size / max(w, h)          # original px -> enlarged px
-        W, H = max(1, round(w * f)), max(1, round(h * f))
-        big = img.resize((W, H), Image.BILINEAR)
-        T, edge = self.size, 4
-        stride = max(1, int(T * (1 - overlap)))
-        boxes, scores, cls = [], [], []
-        for y0 in tile_starts(H, T, stride):
-            for x0 in tile_starts(W, T, stride):
-                tile = Image.new("RGB", (T, T), (114, 114, 114))
-                tile.paste(big.crop((x0, y0, min(x0 + T, W), min(y0 + T, H))), (0, 0))
-                b, s_, c_ = decode(self._run(tile), 1.0, 0, 0, T, T, score)
-                for i in nms(b, s_, c_, iou):
-                    (x1, y1, x2, y2), sc, c = b[i], s_[i], c_[i]
-                    cut_off = ((x0 > 0 and x1 <= edge) or (y0 > 0 and y1 <= edge) or
-                               (x0 + T < W and x2 >= T - edge) or (y0 + T < H and y2 >= T - edge))
-                    if not cut_off:
-                        boxes.append((min((x1 + x0) / f, w), min((y1 + y0) / f, h),
-                                      min((x2 + x0) / f, w), min((y2 + y0) / f, h)))
-                        scores.append(sc)
-                        cls.append(c)
-        for d in self.detect(img, score, iou):                   # the whole-photo pass
-            boxes.append(d["box"]); scores.append(d["score"]); cls.append(d["class_id"])
-        if not boxes:
-            return []
-        return self._named(np.array(boxes, float), np.array(scores, float), np.array(cls, int), iou)
+        s = self.size / max(w, h)
+        dx, dy = (self.size - round(w * s)) // 2, (self.size - round(h * s)) // 2     # grey border
+        square = Image.new("RGB", (self.size, self.size), (114, 114, 114))
+        square.paste(img.resize((round(w * s), round(h * s)), Image.BILINEAR), (dx, dy))
+
+        # 2. run the network: output is (4 box numbers + 7 class scores) x 21504 candidates
+        x = np.asarray(square, dtype=np.float32) / 255     # pixels 0-255 -> 0-1, shape (1024, 1024, 3)
+        x = x.transpose(2, 0, 1)                            # colour first: (3, 1024, 1024)
+        x = x[np.newaxis]                                   # a batch of one photo: (1, 3, 1024, 1024)
+        outputs = self.session.run(None, {self.session.get_inputs()[0].name: x})
+        out = outputs[0][0]                                 # first output, first photo: (11, 21504)
+        out = out.T                                         # one row per candidate box: (21504, 11)
+
+        # 3. keep confident candidates and convert (centre x, centre y, width, height) to corners
+        scores, classes = out[:, 4:].max(1), out[:, 4:].argmax(1)
+        keep = scores > min_score
+        cx, cy, bw, bh = out[keep, :4].T
+        cx = (cx - dx) / s     # back to photo pixels: remove the grey border, then undo the shrink
+        cy = (cy - dy) / s
+        bw = bw / s            # width and height have no border, only the shrink
+        bh = bh / s
+        boxes = np.stack([cx - bw / 2, cy - bh / 2, cx + bw / 2, cy + bh / 2], 1)
+        scores, classes = scores[keep], classes[keep]
+
+        # 4. remove duplicate boxes of the same part
+        return [{"name": self.names[classes[i]], "score": float(scores[i]), "box": tuple(boxes[i])}
+                for i in nms(boxes, scores, classes)]
 
     def draw(self, img, parts):
-        """Photo with one box per part, plus the colour used for each part type."""
+        """The photo with a coloured box around each part."""
         out = img.convert("RGB").copy()
-        d = ImageDraw.Draw(out)
-        colour = {n: COLORS[i % len(COLORS)] for i, n in enumerate(self.names)}
+        pen = ImageDraw.Draw(out)
         for p in parts:
-            d.rectangle(p["box"], outline=colour[p["name"]], width=max(2, round(max(out.size) / 500)))
-        return out, {n: colour[n] for n in sorted({p["name"] for p in parts})}
+            pen.rectangle(p["box"], outline=self.colour(p["name"]), width=max(2, max(out.size) // 500))
+        return out
+
+    def colour(self, name):
+        return COLOURS[self.names.index(name)]
 
 
-def decode(out, s, px, py, w, h, score=0.30):
-    """Raw YOLOv8 output (4 + classes, N) -> (boxes, scores, classes) in original
-    pixels, keeping boxes above the score threshold. (s, px, py) undo the letterbox."""
-    boxes, scores = out[:4].T, out[4:].T
-    cls, conf = scores.argmax(1), scores.max(1)
-    keep = conf > score
-    boxes, cls, conf = boxes[keep], cls[keep], conf[keep]
-    if not len(conf):
-        return np.zeros((0, 4)), np.zeros(0), np.zeros(0, int)
-    cx, cy, bw, bh = boxes.T
-    x1 = np.clip((cx - bw / 2 - px) / s, 0, w); y1 = np.clip((cy - bh / 2 - py) / s, 0, h)
-    x2 = np.clip((cx + bw / 2 - px) / s, 0, w); y2 = np.clip((cy + bh / 2 - py) / s, 0, h)
-    ok = ((x2 - x1) >= 1) & ((y2 - y1) >= 1)
-    return np.stack([x1, y1, x2, y2], 1)[ok], conf[ok], cls[ok]
-
-
-def nms(boxes, scores, cls, iou=0.45):
-    """Non-maximum suppression: go through boxes from most to least confident
-    and drop any box that overlaps an already-kept box of the same part type
-    by more than `iou`. Returns the indices kept."""
-    boxes = np.asarray(boxes, float)
-    if len(boxes) == 0:
-        return []
-    x1, y1, x2, y2 = boxes.T
-    area = (x2 - x1) * (y2 - y1)
-    order = np.argsort(-np.asarray(scores), kind="stable")
+def nms(boxes, scores, classes, max_overlap=0.45):
+    """Non-maximum suppression: take boxes from most to least confident, and drop
+    any box that overlaps an already-kept box of the same type too much."""
     keep = []
-    while order.size:
-        i, rest = order[0], order[1:]
-        keep.append(int(i))
-        inter = (np.clip(np.minimum(x2[i], x2[rest]) - np.maximum(x1[i], x1[rest]), 0, None) *
-                 np.clip(np.minimum(y2[i], y2[rest]) - np.maximum(y1[i], y1[rest]), 0, None))
-        union = area[i] + area[rest] - inter
-        overlap = np.where(union > 0, inter / np.where(union > 0, union, 1), 0) > iou
-        order = rest[~(overlap & (cls[rest] == cls[i]))]
+    for i in np.argsort(-scores):
+        duplicate = any(classes[k] == classes[i] and iou(boxes[k], boxes[i]) > max_overlap for k in keep)
+        if not duplicate:
+            keep.append(i)
     return keep
 
 
-def tile_starts(length, tile, stride):
-    """Where tiles start along one side: regular steps, last tile flush with the end."""
-    if length <= tile:
-        return [0]
-    return list(range(0, length - tile, stride)) + [length - tile]
+def iou(a, b):
+    """Intersection over union: how much two boxes overlap (0 = not at all, 1 = identical)."""
+    w = max(0, min(a[2], b[2]) - max(a[0], b[0]))
+    h = max(0, min(a[3], b[3]) - max(a[1], b[1]))
+    inter = w * h
+    union = (a[2] - a[0]) * (a[3] - a[1]) + (b[2] - b[0]) * (b[3] - b[1]) - inter
+    return inter / union if union > 0 else 0
 
 
 # =====================================================================
-# 3. CHIP OCR - read the part number on each large chip
+# Part 3. REPAIR DATA - 600 synthetic repair jobs
 # =====================================================================
-# Chip markings are tiny, grey laser etching on black, and the chip can sit at
-# any of four rotations, so plain OCR reads almost nothing (4 of 36 chips).
-# We enlarge and clean each crop, read it at 4 rotations with up to 3 clean-ups,
-# and match the text against a parts catalogue (24 of 36, no false claims).
+# We have no real workshop data, so we generate it. Each job has a short
+# technician note, the true fault, and an outcome (Repairable / BER) and repair
+# time that depend on board type, age, repair history and fault, plus random
+# noise so the models cannot be perfect.
 
-MIN_SIDE = 60            # px in the photo; smaller chips are not attempted
-FUZZY = 0.83             # how similar OCR text must be to a catalogue part number
-VARIANTS = [             # clean-ups, tried in order until one gives an exact catalogue hit
-    {"inner": 0.0, "target": 900, "median": 0, "psm": 6},      # whole crop
-    {"inner": 0.08, "target": 1200, "median": 3, "psm": 6},    # trim the pins, smooth the package texture
-    {"inner": 0.08, "target": 900, "median": 0, "psm": 11},    # sparse-text mode for scattered markings
-]
-LOOKALIKE = str.maketrans("OQDILSBZG", "000115826")   # characters OCR mixes up on chips
-
-
-def norm(s):
-    return re.sub(r"[^A-Z0-9]", "", s.upper())
-
-
-def load_catalogue(path=ROOT / "data" / "ic_catalogue.csv"):
-    with open(path, newline="", encoding="utf-8") as f:
-        return [{**r, "norm": norm(r["key"])} for r in csv.DictReader(f)]
-
-
-def prepare(crop, inner=0.0, target=900, median=0, **_):
-    """Enlarge, stretch contrast, sharpen, and make the text dark on light."""
-    if inner:
-        w, h = crop.size
-        dx, dy = int(w * inner), int(h * inner)
-        crop = crop.crop((dx, dy, w - dx, h - dy))
-    g = ImageOps.grayscale(crop)
-    s = min(8.0, max(1.0, target / max(g.size)))
-    g = g.resize((round(g.width * s), round(g.height * s)), Image.LANCZOS)
-    if median:
-        g = g.filter(ImageFilter.MedianFilter(median))
-    g = ImageOps.autocontrast(g, cutoff=1)
-    g = g.filter(ImageFilter.UnsharpMask(radius=2, percent=120, threshold=2))
-    return ImageOps.invert(g) if np.median(np.asarray(g)) < 128 else g
-
-
-def _read_words(img, psm):
-    """Tesseract words with their confidence, and the text grouped into lines."""
-    with _single_thread_tesseract():
-        d = pytesseract.image_to_data(img, config=f"--psm {psm}", output_type=pytesseract.Output.DICT)
-    words, lines = [], {}
-    for txt, conf, b, p, ln in zip(d["text"], d["conf"], d["block_num"], d["par_num"], d["line_num"]):
-        if txt.strip():
-            words.append((txt.strip(), float(conf)))
-            lines.setdefault((b, p, ln), []).append(txt.strip())
-    return words, [" ".join(v) for v in lines.values()]
+BOARD_TYPES = {                      # complexity -> longer repairs; risk -> more often BER
+    "PSU-CTRL": (1.0, 0.0), "MCU-MAIN": (1.4, 0.3), "SENSOR-IF": (1.1, 0.1),
+    "RF-COMM": (1.8, 0.7), "MOTOR-DRV": (1.2, 0.2), "DISPLAY-DRV": (1.3, 0.2),
+}
+FAULTS = {                           # fault: (typical hours, extra BER risk, phrases a technician might write)
+    "short_circuit": (2.5, 0.2, ["capacitor shorted to ground", "dead short on the 5V rail",
+                                 "supply goes into current limit at power up", "mosfet drain shorted to source",
+                                 "solder bridge between adjacent pins", "near zero ohms between VCC and ground",
+                                 "chip running hot, internal short suspected", "burn mark under the shorted capacitor"]),
+    "open_circuit": (2.0, 0.0, ["open track near the mounting hole", "cracked solder joint on the resistor",
+                                "no continuity on the trace to the connector", "resistor measures open",
+                                "lifted pad, track broken", "via has no continuity between layers",
+                                "intermittent signal, hairline crack in track", "dry joint found under magnification"]),
+    "component_failure": (1.8, -0.2, ["IC failed, no output on the pin", "electrolytic capacitor bulging, high ESR",
+                                      "diode failed open on diode test", "crystal oscillator not starting",
+                                      "op amp output stuck high", "mosfet gate damaged, not switching",
+                                      "relay coil open, relay not clicking", "optocoupler not responding"]),
+    "corrosion": (4.0, 1.4, ["visible corrosion near the connector", "green deposits on the pins",
+                             "salt residue across the lower edge", "moisture ingress, tracks eaten away",
+                             "white crusty oxidation around the vias", "conformal coating peeled, corrosion underneath",
+                             "corroded legs on the IC", "board shows water damage and rust on the shield"]),
+    "connector_fault": (1.2, -0.8, ["connector pins bent", "loose contact in the connector",
+                                    "cable harness intermittent at the plug", "connector housing cracked",
+                                    "pin 3 of the header pushed back", "header pins worn, poor mating",
+                                    "ribbon cable socket latch broken", "contact resistance high on the plug"]),
+    "power_supply": (2.2, 0.0, ["no output on the 5V rail", "3.3V regulator output low",
+                                "regulator is hot, output drooping", "fuse blown on the input",
+                                "ripple on the supply too high", "switching regulator not starting up",
+                                "input voltage present but no rail out", "power LED off, supply dead"]),
+}
+OPENERS = ["Board received from unit,", "Checked on the bench,", "Initial inspection done,", ""]
+CLOSERS = ["will replace and retest.", "replaced and tested ok.", "needs further testing.", "parts ordered."]
 
 
-def match_catalogue(text, catalogue):
-    """Best catalogue part found in the OCR text, and how sure the match is.
-    An exact match anywhere in the text wins. Otherwise a fuzzy match is allowed,
-    but only for part numbers of 6+ characters with both letters and digits,
-    and only within ONE printed line, so noise spread over several lines can
-    never add up to a part number."""
-    joined = norm(text)
-    if not joined:
-        return None, 0.0
-    lines = [norm(ln) for ln in text.splitlines() if norm(ln)]
-    best, best_r = None, 0.0
-    for entry in catalogue:
-        k = entry["norm"]
-        if k in joined:
-            r = 1.0 + len(k) / 100                   # prefer the longest exact match
-        elif len(k) >= 6 and re.search(r"\d", k) and re.search(r"[A-Z]", k):
-            r = _fuzzy(k, lines)
-            if r < FUZZY:
-                continue
-        else:
-            continue
-        if r > best_r:
-            best, best_r = entry, r
-    return best, best_r
+def make_note(fault):
+    """1-2 phrases about the true fault and, in a quarter of the notes, one extra phrase
+    about a randomly chosen fault (usually a different one: real notes are not always clear-cut)."""
+    phrases = random.sample(FAULTS[fault][2], k=random.choice([1, 2]))
+    if random.random() < 0.25:
+        phrases.append(random.choice(FAULTS[random.choice(list(FAULTS))][2]))
+    random.shuffle(phrases)
+    note = " ".join([random.choice(OPENERS), ", ".join(phrases) + ",", random.choice(CLOSERS)]).strip()
+    return note[0].upper() + note[1:]
 
 
-def _fuzzy(key, lines):
-    """Similarity of `key` to the best same-length window of one line, after
-    folding look-alike characters. The window must contain real digits, so
-    letters alone cannot be 'corrected' into a part number."""
-    kf, need = key.translate(LOOKALIKE), (sum(c.isdigit() for c in key) + 1) // 2
-    best = 0.0
-    for ln in lines:
-        if len(ln) < len(key) - 1:
-            continue
-        for i in range(max(1, len(ln) - len(key) + 1)):
-            win = ln[i:i + len(key)]
-            if sum(c.isdigit() for c in win) >= need:
-                best = max(best, difflib.SequenceMatcher(None, kf, win.translate(LOOKALIKE)).ratio())
-    return best
-
-
-def read_ic(crop, catalogue):
-    """Read one chip crop. Returns dict(text, rotation, match): the best reading
-    over the clean-ups and rotations; `match` is the catalogue part or None."""
-    best = None
-    for v in VARIANTS:
-        base = prepare(crop, **v)
-        for rot in (0, 90, 180, 270):
-            words, lines = _read_words(base.rotate(rot, expand=True, fillcolor=255), v["psm"])
-            text = "\n".join(lines)
-            entry, ratio = match_catalogue(text, catalogue)
-            # score = how much confident text was read, plus a big bonus for a catalogue hit
-            score = sum(len(norm(t)) * c / 100 for t, c in words if c >= 40 and len(norm(t)) >= 2)
-            score += 100 * ratio if entry else 0
-            if best is None or score > best["score"]:
-                best = {"text": text, "rotation": rot, "score": score, "ratio": ratio,
-                        "match": entry and {k: entry[k] for k in ("key", "manufacturer", "description")}}
-            if ratio >= 1.0:
-                return best                              # exact catalogue hit: done
-    return best
-
-
-def read_ics(img, parts, catalogue, max_ics=6):
-    """Read the markings on the largest detected ICs of a board photo."""
-    def area(p):
-        return (p["box"][2] - p["box"][0]) * (p["box"][3] - p["box"][1])
-    ics = [p for p in parts if p["name"] == "IC"
-           and min(p["box"][2] - p["box"][0], p["box"][3] - p["box"][1]) >= MIN_SIDE]
-    rgb = img.convert("RGB")
-    return [{**read_ic(rgb.crop(tuple(round(v) for v in p["box"])), catalogue), "box": p["box"]}
-            for p in sorted(ics, key=area, reverse=True)[:max_ics]]
-
-
-# =====================================================================
-# 4. BOM - parts list built from the detector and the chip OCR
-# =====================================================================
-
-def build_bom(parts, chips=()):
-    """One line per identified chip (part number, maker, function), then one
-    line per part type with its count. It lists what the AI found in the photo:
-    the detector misses about half of the smallest parts, so the quantities are
-    a starting point to check, not a complete BOM."""
-    counts = pd.Series([p["name"] for p in parts], dtype=str).value_counts().to_dict()
-    found = [c["match"] for c in chips if c.get("match")]
+def make_records(n=600):
+    random.seed(SEED)
+    rng = np.random.default_rng(SEED)
     rows = []
-    for key in dict.fromkeys(m["key"] for m in found):           # unique, in order
-        m = next(x for x in found if x["key"] == key)
-        rows.append({"Part type": "IC", "Part number": key, "Manufacturer": m["manufacturer"],
-                     "Description": m["description"], "Qty": sum(x["key"] == key for x in found)})
-    if "IC" in counts:
-        counts["IC"] -= len(found)
-    order = ["IC", "Transistor/Diode", "Connector", "Switch", "Inductor", "Capacitor", "Resistor"]
-    for name in sorted(counts, key=order.index):
-        if counts[name] > 0:
-            rows.append({"Part type": name, "Part number": "(not identified)" if name == "IC" and found else "",
-                         "Manufacturer": "", "Description": "", "Qty": int(counts[name])})
-    return pd.DataFrame(rows, columns=["Part type", "Part number", "Manufacturer", "Description", "Qty"])
+    for i in range(n):
+        board, fault = random.choice(list(BOARD_TYPES)), random.choice(list(FAULTS))
+        complexity, board_risk = BOARD_TYPES[board]
+        fault_hours, fault_risk = FAULTS[fault][:2]
+        age = int(np.clip(rng.gamma(3, 2.5), 1, 25))
+        previous = int(np.clip(rng.poisson(0.15 * age), 0, 8))
+        # chance of BER rises with age, previous repairs, a risky fault and a complex board
+        risk = -3.2 + 0.16 * age + 0.45 * previous + fault_risk + board_risk + rng.normal(0, 0.6)
+        ber = rng.random() < 1 / (1 + np.exp(-risk))
+        hours = fault_hours * complexity + 0.05 * age + 0.3 * previous + rng.normal(0, 0.5)
+        rows.append({"board_type": board, "age_years": age, "previous_repairs": previous,
+                     "note": make_note(fault), "fault": fault, "outcome": "BER" if ber else "Repairable",
+                     "repair_hours": round(float(np.clip(hours, 0.5, 12)), 1)})
+    return pd.DataFrame(rows)
 
 
 # =====================================================================
-# 5. EXPLANATION - why the Random Forest gave this prediction
+# Part 4. ML MODELS
 # =====================================================================
+# Model 1 - fault classifier:  note text -> fault         (TF-IDF + Logistic Regression)
+# Model 2 - repair predictor:  board type, fault, age, previous repairs
+#              -> BER risk     (Random Forest classifier)
+#              -> repair hours (Random Forest regressor)
+# Test scores use a 20% test set the models never saw in training; the algorithm
+# comparison uses 5-fold cross-validation on the other 80%.
 
-FEATURES = ["board_type", "fault_category", "age_years", "previous_repairs"]
+INPUTS = ["board_type", "fault", "age_years", "previous_repairs"]
 
 
-def contributions(pipe, X):
-    """Split one Random Forest prediction into a share per input.
+def train_models():
+    from sklearn import __version__ as sklearn_version
+    from sklearn.compose import ColumnTransformer
+    from sklearn.dummy import DummyClassifier, DummyRegressor
+    from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
+    from sklearn.feature_extraction.text import TfidfVectorizer
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.metrics import accuracy_score, confusion_matrix, f1_score, mean_absolute_error, recall_score, roc_auc_score
+    from sklearn.model_selection import cross_val_score, train_test_split
+    from sklearn.naive_bayes import MultinomialNB
+    from sklearn.pipeline import Pipeline
+    from sklearn.preprocessing import OneHotEncoder
+    from sklearn.svm import LinearSVC
 
-    A forest is many decision trees. Each tree sends the job down a path of
-    yes/no questions; every question moves that tree's estimate from the parent
-    node's value to the child's, and we credit that change to the input the
-    question was about. Averaged over all trees:
+    df = make_records()
+    df.to_csv(DATA / "repair_records.csv", index=False)
+    train, test = train_test_split(df, test_size=0.2, random_state=SEED, stratify=df["fault"])
+    metrics = {"records": len(df), "test_jobs": len(test), "ber_share": round((df["outcome"] == "BER").mean(), 2),
+               "sklearn_version": sklearn_version}
 
-        prediction = starting point + sum of the inputs' contributions
+    # ---- Model 1: fault classifier. Compare three text classifiers with 5-fold cross-validation.
+    def text_model(classifier):
+        # TF-IDF turns a note into numbers: words and word pairs that are frequent in
+        # this note but rare in other notes get high weights
+        return Pipeline([("tfidf", TfidfVectorizer(ngram_range=(1, 2), sublinear_tf=True, min_df=2)),
+                         ("clf", classifier)])
 
-    exactly, with no approximation.
+    candidates = {"Naive Bayes": MultinomialNB(),
+                  "Logistic Regression": LogisticRegression(C=5, max_iter=2000),
+                  "Linear SVM": LinearSVC()}
+    metrics["fault_comparison"] = {}
+    for name, clf in candidates.items():
+        scores = cross_val_score(text_model(clf), train["note"], train["fault"], cv=5, scoring="f1_macro")
+        metrics["fault_comparison"][name] = round(scores.mean(), 3)
 
-    pipe: Pipeline(prep, RandomForest). X: one-row DataFrame.
-    Returns (starting point, {input: contribution}, prediction).
-    """
-    prep, forest = pipe.named_steps["prep"], pipe.named_steps["model"]
-    classifier = hasattr(forest, "predict_proba")
-    row = prep.transform(X)
-    row = row.toarray() if hasattr(row, "toarray") else np.asarray(row)
-    # one-hot columns such as 'cat__board_type_RF-COMM' belong to the input 'board_type'
-    owner = [next(f for f in FEATURES if n.split("__", 1)[1].startswith(f))
-             for n in prep.get_feature_names_out()]
-    contrib = dict.fromkeys(FEATURES, 0.0)
-    start = 0.0
-    for est in forest.estimators_:
-        t = est.tree_
-        val = t.value[:, 0, :]
-        # classifier: probability of BER at each node; regressor: mean hours at each node
-        val = (val / val.sum(1, keepdims=True))[:, 1] if classifier else val[:, 0]
+    # we use Logistic Regression, not the SVM: it also gives a probability for each fault
+    fault_model = text_model(LogisticRegression(C=5, max_iter=2000)).fit(train["note"], train["fault"])
+    predicted = fault_model.predict(test["note"])
+    metrics["fault_accuracy"] = round(accuracy_score(test["fault"], predicted), 3)
+    metrics["fault_f1"] = round(f1_score(test["fault"], predicted, average="macro"), 3)
+    metrics["fault_labels"] = list(fault_model.classes_)
+    metrics["fault_confusion"] = confusion_matrix(test["fault"], predicted, labels=fault_model.classes_).tolist()
+
+    # ---- Model 2: Random Forests on the four job inputs
+    def forest(model):
+        one_hot = ColumnTransformer([("cat", OneHotEncoder(handle_unknown="ignore"), ["board_type", "fault"]),
+                                     ("num", "passthrough", ["age_years", "previous_repairs"])],
+                                    sparse_threshold=0)       # plain table, not a sparse matrix
+        return Pipeline([("prep", one_hot), ("model", model)])
+
+    ber_train = (train["outcome"] == "BER").astype(int)     # 1 = BER, 0 = Repairable
+    ber_test = (test["outcome"] == "BER").astype(int)
+    ber_model = forest(RandomForestClassifier(n_estimators=200, max_depth=6, min_samples_leaf=5,
+                                              class_weight="balanced", random_state=SEED))
+    ber_model.fit(train[INPUTS], ber_train)
+    risk = ber_model.predict_proba(test[INPUTS])[:, 1]
+    always_repairable = DummyClassifier().fit(train[INPUTS], ber_train)     # the baseline to beat
+    metrics["ber_accuracy"] = round(accuracy_score(ber_test, risk >= 0.5), 3)
+    metrics["ber_baseline_accuracy"] = round(always_repairable.score(test[INPUTS], ber_test), 3)
+    metrics["ber_auc"] = round(roc_auc_score(ber_test, risk), 3)
+    metrics["ber_recall"] = round(recall_score(ber_test, risk >= 0.5), 3)     # share of BER boards caught
+
+    hours_model = forest(RandomForestRegressor(n_estimators=200, max_depth=8, min_samples_leaf=5, random_state=SEED))
+    hours_model.fit(train[INPUTS], train["repair_hours"])
+    average_guess = DummyRegressor().fit(train[INPUTS], train["repair_hours"])  # the baseline to beat
+    metrics["hours_mae"] = round(mean_absolute_error(test["repair_hours"], hours_model.predict(test[INPUTS])), 2)
+    metrics["hours_baseline_mae"] = round(mean_absolute_error(test["repair_hours"], average_guess.predict(test[INPUTS])), 2)
+
+    for name, model in [("ber_importance", ber_model), ("hours_importance", hours_model)]:
+        metrics[name] = {k: round(v, 3) for k, v in importance(model).items()}
+
+    MODELS.mkdir(exist_ok=True)
+    joblib.dump({"fault": fault_model, "ber": ber_model, "hours": hours_model}, MODELS / "ml_models.joblib")
+    (MODELS / "metrics.json").write_text(json.dumps(metrics, indent=2))
+    return metrics
+
+
+def input_of(column):
+    """Which of the 4 inputs a model column belongs to ('cat__board_type_RF-COMM' -> 'board_type')."""
+    after_prefix = column.split("__")[1]        # 'cat__board_type_RF-COMM' -> 'board_type_RF-COMM'
+    for name in INPUTS:
+        if after_prefix.startswith(name):
+            return name
+
+
+def importance(model):
+    """Random Forest feature importance, with the one-hot columns added back up per input."""
+    total = dict.fromkeys(INPUTS, 0.0)
+    for column, value in zip(model["prep"].get_feature_names_out(), model["model"].feature_importances_):
+        total[input_of(column)] += float(value)
+    return total
+
+
+# =====================================================================
+# Part 5. EXPLANATION - why did the Random Forest give this answer?
+# =====================================================================
+# Each tree asks yes/no questions about the job ("age <= 7.5?"). Every answer
+# moves the tree's estimate from one node to the next, and we credit that change
+# to the input the question was about. Averaged over all 200 trees:
+#
+#     prediction = starting value + contribution of each input        (exactly)
+
+def explain(model, job):
+    """job: one-row DataFrame. Returns (starting value, {input: contribution}, prediction)."""
+    row = model["prep"].transform(job)
+    columns = [input_of(c) for c in model["prep"].get_feature_names_out()]
+    is_classifier = hasattr(model["model"], "predict_proba")
+    trees = model["model"].estimators_
+    start, parts = 0.0, dict.fromkeys(INPUTS, 0.0)
+    for tree in trees:
+        t = tree.tree_
+        if is_classifier:
+            estimate = t.value[:, 0, 1]             # at each node: the (weighted) share of BER jobs
+        else:
+            estimate = t.value[:, 0, 0]             # at each node: the average repair hours
         node = 0
-        start += val[0]
-        while t.children_left[node] != -1:                       # walk down to a leaf
-            f = t.feature[node]
-            child = t.children_left[node] if row[0, f] <= t.threshold[node] else t.children_right[node]
-            contrib[owner[f]] += val[child] - val[node]
+        start += estimate[0]
+        while t.children_left[node] != -1:         # walk down until we reach a leaf
+            go_left = row[0, t.feature[node]] <= t.threshold[node]
+            child = t.children_left[node] if go_left else t.children_right[node]
+            parts[columns[t.feature[node]]] += estimate[child] - estimate[node]
             node = child
-    n = len(forest.estimators_)
-    contrib = {k: float(v / n) for k, v in contrib.items()}
-    return float(start / n), contrib, float(start / n + sum(contrib.values()))
+    start /= len(trees)
+    parts = {k: v / len(trees) for k, v in parts.items()}
+    return start, parts, start + sum(parts.values())
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["train"]:
+        print(json.dumps(train_models(), indent=2))
+    else:
+        print(__doc__)
